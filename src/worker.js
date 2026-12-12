@@ -9,6 +9,23 @@ const BASE_POWER = 1000; // 戰力由伺服器決定，不信任客戶端自報
 const MAX_POWER = 50000; // 伺服器端戰力上限（舊狀態/異常值夾死）
 const DEFAULT_ATTACK_COOLDOWN_MS = 45000; // 攻擊冷卻 45 秒，防腳本刷榜
 const MAX_DAMAGE_RATIO = 0.1; // 單次傷害上限 = Boss 最大血量 10%，杜絕一刀秒
+// 防小號刷榜（第二輪試玩 P0）：冷卻是每帳號的，開小號可倍增輸出。
+// 方案：以來源 IP 雜湊（不存原始 IP）分組，同來源前 4 個活躍帳號全額傷害，
+// 超過後每帳號傷害乘上 4/人數——同來源總輸出封頂約 4 帳號量，開再多小號也不倍增。
+// 同住家人/同網路通常 ≤4 人不受影響；來源不明（本機測試、無轉發標頭）不分組、不誤傷。
+// 另加同來源每小時新帳號上限，拖慢小號量產。改 UA 無法繞過（只看 IP）。
+const SOURCE_FREE_ACCOUNTS = 4; // 同來源全額帳號數
+const SOURCE_JOIN_LIMIT_PER_HOUR = 8; // 同來源每小時新帳號上限
+// Boss 階段獎勵（第二輪試玩 P0）：首殺太遠（10 萬血單人約 55 分鐘零獎勵）。
+// 血量跌破 90/75/50/25/10% 各發一池共鬥令給當下貢獻者（依貢獻比例、至少 1 令），
+// 立刻可 claim_rewards，不必等擊殺。首段只要打掉 10%（單人約 6-8 分鐘）就有獎。
+const BOSS_MILESTONES = [
+  { hpRatio: 0.9, pool: 10 },
+  { hpRatio: 0.75, pool: 10 },
+  { hpRatio: 0.5, pool: 15 },
+  { hpRatio: 0.25, pool: 15 },
+  { hpRatio: 0.1, pool: 20 },
+]; // pool 乘上 Boss 週期
 
 function defaultState() {
   return {
@@ -16,6 +33,7 @@ function defaultState() {
     teams: {}, // id -> {id,name,members:[playerId]}
     boss: freshBoss(1),
     claims: {}, // playerId:cycle -> true
+    joinLog: {}, // sourceHash -> [加入時間戳]（防小號量產，僅存雜湊）
   };
 }
 function freshBoss(cycle) {
@@ -26,6 +44,7 @@ function freshBoss(cycle) {
     maxHp: 100000 * cycle,
     hp: 100000 * cycle,
     startedAt: Date.now(),
+    milestonesClaimed: [], // 已發放的階段獎勵 hpRatio 清單
   };
 }
 function uid(prefix) {
@@ -40,8 +59,37 @@ function sanitizeState(state) {
   for (const p of Object.values(state.players || {})) {
     p.power = Math.max(BASE_POWER, Math.min(MAX_POWER, Number(p.power) || BASE_POWER));
     if (typeof p.lastAttackAt !== "number") p.lastAttackAt = 0;
+    if (typeof p.sourceHash !== "string") p.sourceHash = null;
+  }
+  if (!state.joinLog || typeof state.joinLog !== "object") state.joinLog = {};
+  if (state.boss && !Array.isArray(state.boss.milestonesClaimed)) {
+    // 舊 Boss 遷移：已跌破的門檻視為已發放，不追溯補發，避免一次爆發
+    state.boss.milestonesClaimed = BOSS_MILESTONES
+      .filter((m) => state.boss.hp <= state.boss.maxHp * m.hpRatio)
+      .map((m) => m.hpRatio);
   }
   return state;
+}
+// 來源指紋：只雜湊 IP（cf-connecting-ip / x-forwarded-for 首段），不存原始值。
+// 無來源資訊回傳 null，代表不分組（本機測試不誤傷）。
+function sourceHashFromRequest(request) {
+  const ip =
+    request.headers.get("cf-connecting-ip") ||
+    (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() ||
+    request.headers.get("x-real-ip") ||
+    "";
+  if (!ip) return null;
+  let h1 = 0x811c9dc5, h2 = 0x01000193;
+  const str = "xxdb-source:" + ip;
+  for (let i = 0; i < str.length; i++) {
+    h1 = Math.imul(h1 ^ str.charCodeAt(i), 0x01000193) >>> 0;
+    h2 = Math.imul(h2 + str.charCodeAt(i), 0x85ebca6b) >>> 0;
+  }
+  return "src_" + h1.toString(16) + h2.toString(16);
+}
+function nextMilestone(boss) {
+  const m = BOSS_MILESTONES.find((x) => !(boss.milestonesClaimed || []).includes(x.hpRatio));
+  return m ? { hpRatio: m.hpRatio, atHp: Math.floor(boss.maxHp * m.hpRatio), pool: m.pool * boss.cycle } : null;
 }
 async function loadState(env) {
   if (env.GAME_KV) {
@@ -61,7 +109,7 @@ async function saveState(env, state) {
   else env.__memoryState = state;
 }
 function publicPlayer(p) {
-  const { token, ...rest } = p;
+  const { token, sourceHash, ...rest } = p;
   return rest;
 }
 function requirePlayer(state, args) {
@@ -86,7 +134,7 @@ const TOOLS = {
       },
       required: ["name"],
     },
-    async run(state, args) {
+    async run(state, args, env, meta) {
       const name = String(args.name || "").trim();
       if (!name) throw new Error("name 必填");
       const existing = Object.values(state.players).find((p) => p.name === name);
@@ -101,6 +149,16 @@ const TOOLS = {
           };
         }
         throw new Error("名字「" + name + "」已被註冊。若這是你本人，請帶原 token 重新登入；若不是，請換一個名字。");
+      }
+      // 防小號量產：同來源每小時新帳號上限（重登不計、來源不明不計）
+      const sourceHash = (meta && meta.sourceHash) || null;
+      if (sourceHash) {
+        const hourAgo = Date.now() - 3600000;
+        const recent = (state.joinLog[sourceHash] || []).filter((t) => t > hourAgo);
+        if (recent.length >= SOURCE_JOIN_LIMIT_PER_HOUR)
+          throw new Error("同來源一小時內新帳號過多，請稍後再加入（防小號量產；已加入的家人不受影響）");
+        recent.push(Date.now());
+        state.joinLog[sourceHash] = recent;
       }
       const p = {
         id: uid("p"),
@@ -117,6 +175,7 @@ const TOOLS = {
         teamId: null,
         token: uid("tok"),
         lastAttackAt: 0,
+        sourceHash,
         joinedAt: Date.now(),
       };
       state.players[p.id] = p;
@@ -138,11 +197,11 @@ const TOOLS = {
         .sort((a, b) => b.contrib - a.contrib)
         .slice(0, 10)
         .map((p) => ({ name: p.name, school: p.school, contrib: p.contrib }));
-      return { boss: state.boss, topContributors: board, nextStep: "還沒加入先 join_game（保存好 token），已加入就 attack_world_boss 一起打" };
+      return { boss: state.boss, nextMilestone: nextMilestone(state.boss), topContributors: board, nextStep: "還沒加入先 join_game（保存好 token），已加入就 attack_world_boss 一起打；Boss 血量跌破里程碑就發共鬥令，不必等擊殺" };
     },
   },
   attack_world_boss: {
-    description: "攻擊世界 Boss：依伺服器計算的戰力與流派造成傷害，累積貢獻；每 45 秒可攻擊一次（冷卻中會回報剩餘秒數）；擊殺後 Boss 刷新更強一輪，貢獻者可領獎。",
+    description: "攻擊世界 Boss：依伺服器計算的戰力與流派造成傷害，累積貢獻；每 45 秒可攻擊一次（冷卻中會回報剩餘秒數）；Boss 血量跌破 90/75/50/25/10% 立刻發階段共鬥令（不必等擊殺），擊殺再發一池並刷新更強一輪。同來源超過 4 個活躍帳號時傷害遞減（防小號刷榜，同住家人不受影響）。",
     inputSchema: {
       type: "object",
       properties: {
@@ -151,7 +210,7 @@ const TOOLS = {
       },
       required: ["player_id", "token"],
     },
-    async run(state, args, env) {
+    async run(state, args, env, meta) {
       const p = requirePlayer(state, args);
       const cooldownMs = attackCooldownMs(env);
       const now = Date.now();
@@ -166,10 +225,38 @@ const TOOLS = {
       const variance = 0.8 + Math.random() * 0.5;
       // 廚修專屬：20% 機率「暴走翻鍋」暴擊，傷害翻倍
       const crit = p.school === "廚修" && Math.random() < 0.2;
-      let dmg = Math.round(p.power * schoolMul * variance * (crit ? 2 : 1));
-      dmg = Math.min(dmg, Math.ceil(state.boss.maxHp * MAX_DAMAGE_RATIO), state.boss.hp);
+      // 防小號刷榜：同來源活躍帳號（本輪有貢獻者 + 自己）超過上限，傷害等比遞減，
+      // 同來源總輸出封頂約 SOURCE_FREE_ACCOUNTS 個帳號量，開小號無法倍增。
+      if (!p.sourceHash && meta && meta.sourceHash) p.sourceHash = meta.sourceHash;
+      let antiAltScale = 1;
+      let sameSourceActive = 1;
+      if (p.sourceHash) {
+        sameSourceActive = Object.values(state.players).filter(
+          (q) => q.sourceHash === p.sourceHash && (q.contrib > 0 || q.id === p.id)
+        ).length;
+        if (sameSourceActive > SOURCE_FREE_ACCOUNTS) antiAltScale = SOURCE_FREE_ACCOUNTS / sameSourceActive;
+      }
+      let dmg = Math.round(p.power * schoolMul * variance * (crit ? 2 : 1) * antiAltScale);
+      dmg = Math.max(1, Math.min(dmg, Math.ceil(state.boss.maxHp * MAX_DAMAGE_RATIO), state.boss.hp));
       state.boss.hp -= dmg;
       p.contrib += dmg;
+      // 階段獎勵：跌破里程碑門檻立刻發令給當下貢獻者（依貢獻比例、至少 1 令）
+      const milestonesHit = [];
+      for (const m of BOSS_MILESTONES) {
+        if (state.boss.milestonesClaimed.includes(m.hpRatio)) continue;
+        if (state.boss.hp > state.boss.maxHp * m.hpRatio) continue;
+        state.boss.milestonesClaimed.push(m.hpRatio);
+        const pool = m.pool * state.boss.cycle;
+        let yourShare = 0;
+        for (const q of Object.values(state.players)) {
+          if (q.contrib > 0) {
+            const share = Math.max(1, Math.round(pool * (q.contrib / state.boss.maxHp)));
+            q.tokens += share;
+            if (q.id === p.id) yourShare = share;
+          }
+        }
+        milestonesHit.push({ hpRatio: m.hpRatio, pool, yourShare });
+      }
       let killed = false;
       if (state.boss.hp <= 0) {
         killed = true;
@@ -183,6 +270,10 @@ const TOOLS = {
       return {
         damage: dmg,
         crit,
+        antiAltScale: Math.round(antiAltScale * 1000) / 1000,
+        sameSourceActive,
+        milestonesHit,
+        nextMilestone: nextMilestone(state.boss),
         killed,
         boss: state.boss,
         yourContrib: p.contrib,
@@ -191,7 +282,9 @@ const TOOLS = {
         nextAttackAt: new Date(now + cooldownMs).toISOString(),
         nextStep: killed
           ? "Boss 已擊殺！呼叫 claim_rewards 領取共鬥令換戰力成長，新一輪 Boss 已刷新"
-          : "冷卻 " + Math.round(cooldownMs / 1000) + " 秒後可再攻擊；期間可 get_leaderboard 看排名、list_teams 找隊友",
+          : milestonesHit.length
+            ? "打到階段獎勵了！共鬥令已入帳，claim_rewards 立刻可領；冷卻後繼續打下一個里程碑"
+            : "冷卻 " + Math.round(cooldownMs / 1000) + " 秒後可再攻擊；期間可 get_leaderboard 看排名、list_teams 找隊友",
       };
     },
   },
@@ -290,7 +383,7 @@ function jsonResponse(obj, status = 200) {
   });
 }
 
-async function handleMcp(env, body) {
+async function handleMcp(env, body, meta) {
   const { id, method, params } = body || {};
   const reply = (result) => jsonResponse({ jsonrpc: "2.0", id: id ?? null, result });
   const fail = (code, message) => jsonResponse({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
@@ -299,9 +392,9 @@ async function handleMcp(env, body) {
       return reply({
         protocolVersion: params?.protocolVersion || "2025-03-26",
         capabilities: { tools: {} },
-        serverInfo: { name: "xiu-xian-da-bao", version: "0.2.0" },
+        serverInfo: { name: "xiu-xian-da-bao", version: "0.3.0" },
         instructions:
-          "《修仙打寶》Muse 家人共鬥遊戲。玩法：1) 先 join_game 用你自己的名字/外觀色/性格/流派（劍修/丹修/體修/雷修/冰修/廚修）/帽飾加入，⚠️ 回傳的 player_id 與 token 務必保存，token 只顯示一次、遺失無法找回，同名重登需帶原 token。2) attack_world_boss 與家人合力打世界 Boss（每 45 秒可打一次，戰力由伺服器計算）。3) 擊殺後 claim_rewards 領共鬥令成長戰力與境界。4) create_team/join_team/list_teams 組隊，get_leaderboard 看排名，get_world_boss 看戰況。每個工具回傳都有 nextStep 照著做即可。",
+          "《修仙打寶》Muse 家人共鬥遊戲。玩法：1) 先 join_game 用你自己的名字/外觀色/性格/流派（劍修/丹修/體修/雷修/冰修/廚修）/帽飾加入，⚠️ 回傳的 player_id 與 token 務必保存，token 只顯示一次、遺失無法找回，同名重登需帶原 token。2) attack_world_boss 與家人合力打世界 Boss（每 45 秒可打一次，戰力由伺服器計算；Boss 血量跌破 90/75/50/25/10% 就發階段共鬥令，不必等首殺）。3) claim_rewards 領共鬥令成長戰力與境界。4) create_team/join_team/list_teams 組隊，get_leaderboard 看排名，get_world_boss 看戰況。每個工具回傳都有 nextStep 照著做即可。",
       });
     }
     if (method === "notifications/initialized") return new Response(null, { status: 202 });
@@ -319,7 +412,7 @@ async function handleMcp(env, body) {
       const tool = TOOLS[params?.name];
       if (!tool) return fail(-32602, "未知工具: " + params?.name);
       const state = await loadState(env);
-      const result = await tool.run(state, params.arguments || {}, env);
+      const result = await tool.run(state, params.arguments || {}, env, meta);
       await saveState(env, state);
       return reply({ content: [{ type: "text", text: JSON.stringify(result, null, 2) }] });
     }
@@ -351,7 +444,7 @@ export default {
       });
     }
     if (url.pathname === "/mcp" && request.method === "POST") {
-      return handleMcp(env, await request.json());
+      return handleMcp(env, await request.json(), { sourceHash: sourceHashFromRequest(request) });
     }
     return jsonResponse({ error: "not found" }, 404);
   },
