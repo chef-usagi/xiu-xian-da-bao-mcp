@@ -1,0 +1,17 @@
+# Render Blueprint：免費 Web Service 部署《修仙打寶》MCP 伺服器
+# 用法：把本資料夾推上 GitHub 後，在 Render 選 New > Blueprint 連接 repo，
+# 或手動 New > Web Service（Build: npm install、Start: npm start、Free 方案）。
+services:
+  - type: web
+    name: xiu-xian-da-bao-mcp
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      # 選填：Upstash 免費 Redis，設定後狀態重啟不遺失（在 Render 後台填值，不要寫進 repo）
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
