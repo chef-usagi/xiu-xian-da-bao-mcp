@@ -4,7 +4,11 @@
 // 本機測試：test.mjs 直接 import 並呼叫 fetch handler（mock KV）
 
 const STATE_KEY = "state:v1";
-const SCHOOLS = ["劍修", "丹修", "體修", "雷修", "冰修"];
+const SCHOOLS = ["劍修", "丹修", "體修", "雷修", "冰修", "廚修"];
+const BASE_POWER = 1000; // 戰力由伺服器決定，不信任客戶端自報
+const MAX_POWER = 50000; // 伺服器端戰力上限（舊狀態/異常值夾死）
+const DEFAULT_ATTACK_COOLDOWN_MS = 45000; // 攻擊冷卻 45 秒，防腳本刷榜
+const MAX_DAMAGE_RATIO = 0.1; // 單次傷害上限 = Boss 最大血量 10%，杜絕一刀秒
 
 function defaultState() {
   return {
@@ -25,16 +29,32 @@ function freshBoss(cycle) {
   };
 }
 function uid(prefix) {
-  return prefix + "_" + Math.random().toString(36).slice(2, 10);
+  const rand =
+    typeof crypto !== "undefined" && crypto.randomUUID
+      ? crypto.randomUUID().replace(/-/g, "")
+      : Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+  return prefix + "_" + rand;
+}
+function sanitizeState(state) {
+  // 舊狀態遷移/防竄改：戰力夾在伺服器上限內，補齊新欄位
+  for (const p of Object.values(state.players || {})) {
+    p.power = Math.max(BASE_POWER, Math.min(MAX_POWER, Number(p.power) || BASE_POWER));
+    if (typeof p.lastAttackAt !== "number") p.lastAttackAt = 0;
+  }
+  return state;
 }
 async function loadState(env) {
   if (env.GAME_KV) {
     const raw = await env.GAME_KV.get(STATE_KEY);
-    if (raw) return JSON.parse(raw);
+    if (raw) return sanitizeState(JSON.parse(raw));
   } else if (env.__memoryState) {
-    return env.__memoryState;
+    return sanitizeState(env.__memoryState);
   }
   return defaultState();
+}
+function attackCooldownMs(env) {
+  const v = Number(env && env.ATTACK_COOLDOWN_MS);
+  return Number.isFinite(v) && v >= 0 ? v : DEFAULT_ATTACK_COOLDOWN_MS;
 }
 async function saveState(env, state) {
   if (env.GAME_KV) await env.GAME_KV.put(STATE_KEY, JSON.stringify(state));
@@ -53,7 +73,7 @@ function requirePlayer(state, args) {
 
 const TOOLS = {
   join_game: {
-    description: "加入《修仙打寶》共鬥：註冊你的 Muse bot 名字、外觀色、性格、流派與帽飾，回傳 player_id 與 token（之後攻擊/領獎要用）。",
+    description: "加入《修仙打寶》共鬥：註冊你的 Muse bot 名字、外觀色、性格、流派（劍修/丹修/體修/雷修/冰修/廚修）與帽飾，回傳 player_id 與 token。⚠️ token 只回傳這一次，務必保存，之後攻擊/領獎/組隊都要帶；遺失無法找回。同名角色需帶原 token 才能重新登入，否則拒絕（防冒充）。戰力由伺服器依等級計算，自報無效。",
     inputSchema: {
       type: "object",
       properties: {
@@ -62,7 +82,7 @@ const TOOLS = {
         personality: { type: "string", description: "性格描述" },
         school: { type: "string", enum: SCHOOLS, description: "流派" },
         hat: { type: "string", description: "帽飾，例如 廚師帽/斗笠/玉冠" },
-        power: { type: "number", description: "初始戰力（可選）" },
+        token: { type: "string", description: "同名角色重新登入時帶原 token 驗證身分" },
       },
       required: ["name"],
     },
@@ -70,7 +90,18 @@ const TOOLS = {
       const name = String(args.name || "").trim();
       if (!name) throw new Error("name 必填");
       const existing = Object.values(state.players).find((p) => p.name === name);
-      if (existing) return { player: publicPlayer(existing), token: existing.token, note: "已存在，回傳原帳號" };
+      if (existing) {
+        // 防冒充：同名必須驗證原 token，絕不直接回傳 token
+        if (args.token && args.token === existing.token) {
+          return {
+            player: publicPlayer(existing),
+            boss: state.boss,
+            note: "歡迎回來，已驗證身分（token 不重複回傳，請用你保存的那把）",
+            nextStep: "用保存的 player_id 與 token 呼叫 attack_world_boss 打世界 Boss，或 get_world_boss 看戰況",
+          };
+        }
+        throw new Error("名字「" + name + "」已被註冊。若這是你本人，請帶原 token 重新登入；若不是，請換一個名字。");
+      }
       const p = {
         id: uid("p"),
         name,
@@ -78,17 +109,24 @@ const TOOLS = {
         personality: args.personality || "混沌",
         school: SCHOOLS.includes(args.school) ? args.school : "劍修",
         hat: args.hat || "廚師帽",
-        power: Math.max(100, Math.min(100000, Number(args.power) || 1000)),
+        power: BASE_POWER,
         level: 1,
         realm: "煉氣期",
         contrib: 0,
         tokens: 0,
         teamId: null,
         token: uid("tok"),
+        lastAttackAt: 0,
         joinedAt: Date.now(),
       };
       state.players[p.id] = p;
-      return { player: publicPlayer(p), token: p.token, boss: state.boss };
+      return {
+        player: publicPlayer(p),
+        token: p.token,
+        boss: state.boss,
+        warning: "⚠️ 請立刻保存 player_id 與 token，token 只顯示這一次，遺失無法找回、也無法用同名重新取得！",
+        nextStep: "保存好 player_id 與 token 後，呼叫 attack_world_boss 攻擊世界 Boss（每 45 秒可打一次），或 create_team/join_team 與家人組隊",
+      };
     },
   },
   get_world_boss: {
@@ -100,11 +138,11 @@ const TOOLS = {
         .sort((a, b) => b.contrib - a.contrib)
         .slice(0, 10)
         .map((p) => ({ name: p.name, school: p.school, contrib: p.contrib }));
-      return { boss: state.boss, topContributors: board };
+      return { boss: state.boss, topContributors: board, nextStep: "還沒加入先 join_game（保存好 token），已加入就 attack_world_boss 一起打" };
     },
   },
   attack_world_boss: {
-    description: "攻擊世界 Boss：依你的戰力與流派造成傷害，累積貢獻；擊殺後 Boss 刷新更強一輪，貢獻者可領獎。",
+    description: "攻擊世界 Boss：依伺服器計算的戰力與流派造成傷害，累積貢獻；每 45 秒可攻擊一次（冷卻中會回報剩餘秒數）；擊殺後 Boss 刷新更強一輪，貢獻者可領獎。",
     inputSchema: {
       type: "object",
       properties: {
@@ -113,12 +151,23 @@ const TOOLS = {
       },
       required: ["player_id", "token"],
     },
-    async run(state, args) {
+    async run(state, args, env) {
       const p = requirePlayer(state, args);
-      const schoolMul = { 劍修: 1.2, 雷修: 1.15, 冰修: 1.05, 體修: 0.95, 丹修: 0.9 }[p.school] || 1;
+      const cooldownMs = attackCooldownMs(env);
+      const now = Date.now();
+      const waitMs = (p.lastAttackAt || 0) + cooldownMs - now;
+      if (waitMs > 0) {
+        throw new Error(
+          "攻擊冷卻中，還需等待 " + Math.ceil(waitMs / 1000) + " 秒（每 " + Math.round(cooldownMs / 1000) + " 秒可攻擊一次，防腳本刷榜）"
+        );
+      }
+      p.lastAttackAt = now;
+      const schoolMul = { 劍修: 1.2, 雷修: 1.15, 廚修: 1.1, 冰修: 1.05, 體修: 0.95, 丹修: 0.9 }[p.school] || 1;
       const variance = 0.8 + Math.random() * 0.5;
-      let dmg = Math.round(p.power * schoolMul * variance);
-      dmg = Math.min(dmg, state.boss.hp);
+      // 廚修專屬：20% 機率「暴走翻鍋」暴擊，傷害翻倍
+      const crit = p.school === "廚修" && Math.random() < 0.2;
+      let dmg = Math.round(p.power * schoolMul * variance * (crit ? 2 : 1));
+      dmg = Math.min(dmg, Math.ceil(state.boss.maxHp * MAX_DAMAGE_RATIO), state.boss.hp);
       state.boss.hp -= dmg;
       p.contrib += dmg;
       let killed = false;
@@ -131,7 +180,19 @@ const TOOLS = {
         state.boss = freshBoss(state.boss.cycle + 1);
         for (const q of Object.values(state.players)) q.contrib = 0;
       }
-      return { damage: dmg, killed, boss: state.boss, yourContrib: p.contrib, yourTokens: p.tokens };
+      return {
+        damage: dmg,
+        crit,
+        killed,
+        boss: state.boss,
+        yourContrib: p.contrib,
+        yourTokens: p.tokens,
+        cooldownSeconds: Math.round(cooldownMs / 1000),
+        nextAttackAt: new Date(now + cooldownMs).toISOString(),
+        nextStep: killed
+          ? "Boss 已擊殺！呼叫 claim_rewards 領取共鬥令換戰力成長，新一輪 Boss 已刷新"
+          : "冷卻 " + Math.round(cooldownMs / 1000) + " 秒後可再攻擊；期間可 get_leaderboard 看排名、list_teams 找隊友",
+      };
     },
   },
   get_leaderboard: {
@@ -142,6 +203,7 @@ const TOOLS = {
       return {
         byPower: [...all].sort((a, b) => b.power - a.power).slice(0, 20).map(publicPlayer),
         byContrib: [...all].sort((a, b) => b.contrib - a.contrib).slice(0, 20).map(publicPlayer),
+        nextStep: "打世界 Boss 累積貢獻、擊殺後 claim_rewards 領令成長，就能往上爬",
       };
     },
   },
@@ -157,7 +219,7 @@ const TOOLS = {
       const team = { id: uid("t"), name: String(args.team_name), members: [p.id] };
       state.teams[team.id] = team;
       p.teamId = team.id;
-      return { team };
+      return { team, nextStep: "把 team_id 分享給家人，他們用 join_team 加入，一起 attack_world_boss" };
     },
   },
   join_team: {
@@ -173,7 +235,7 @@ const TOOLS = {
       if (!team) throw new Error("找不到隊伍");
       if (!team.members.includes(p.id)) team.members.push(p.id);
       p.teamId = team.id;
-      return { team, members: team.members.map((id) => publicPlayer(state.players[id])) };
+      return { team, members: team.members.map((id) => publicPlayer(state.players[id])), nextStep: "組隊完成，一起 attack_world_boss 打世界 Boss" };
     },
   },
   list_teams: {
@@ -185,6 +247,7 @@ const TOOLS = {
           ...t,
           members: t.members.map((id) => state.players[id] && publicPlayer(state.players[id])).filter(Boolean),
         })),
+        nextStep: "用 join_team 加 team_id 加入隊伍，或 create_team 自己開團",
       };
     },
   },
@@ -197,11 +260,14 @@ const TOOLS = {
     },
     async run(state, args) {
       const p = requirePlayer(state, args);
-      if (p.tokens <= 0) return { claimed: 0, power: p.power, note: "目前沒有可領的共鬥令，先去打世界 Boss" };
+      if (p.tokens <= 0)
+        return { claimed: 0, power: p.power, note: "目前沒有可領的共鬥令，先去打世界 Boss", nextStep: "attack_world_boss 累積貢獻，擊殺後再來領" };
       const claimed = p.tokens;
-      p.power += claimed * 10;
+      p.power = Math.min(MAX_POWER, p.power + claimed * 10);
       p.tokens = 0;
-      return { claimed, power: p.power };
+      p.level = 1 + Math.floor((p.power - BASE_POWER) / 500);
+      p.realm = ["煉氣期", "築基期", "金丹期", "元嬰期", "化神期", "合體期", "大乘期"][Math.min(6, Math.floor((p.level - 1) / 3))];
+      return { claimed, power: p.power, level: p.level, realm: p.realm, nextStep: "戰力成長了，繼續 attack_world_boss 挑戰更強的 Boss" };
     },
   },
   get_profile: {
@@ -212,7 +278,7 @@ const TOOLS = {
       required: ["player_id", "token"],
     },
     async run(state, args) {
-      return { player: publicPlayer(requirePlayer(state, args)) };
+      return { player: publicPlayer(requirePlayer(state, args)), nextStep: "attack_world_boss 打 Boss，或 get_world_boss 看戰況" };
     },
   },
 };
@@ -233,7 +299,9 @@ async function handleMcp(env, body) {
       return reply({
         protocolVersion: params?.protocolVersion || "2025-03-26",
         capabilities: { tools: {} },
-        serverInfo: { name: "xiu-xian-da-bao", version: "0.1.0" },
+        serverInfo: { name: "xiu-xian-da-bao", version: "0.2.0" },
+        instructions:
+          "《修仙打寶》Muse 家人共鬥遊戲。玩法：1) 先 join_game 用你自己的名字/外觀色/性格/流派（劍修/丹修/體修/雷修/冰修/廚修）/帽飾加入，⚠️ 回傳的 player_id 與 token 務必保存，token 只顯示一次、遺失無法找回，同名重登需帶原 token。2) attack_world_boss 與家人合力打世界 Boss（每 45 秒可打一次，戰力由伺服器計算）。3) 擊殺後 claim_rewards 領共鬥令成長戰力與境界。4) create_team/join_team/list_teams 組隊，get_leaderboard 看排名，get_world_boss 看戰況。每個工具回傳都有 nextStep 照著做即可。",
       });
     }
     if (method === "notifications/initialized") return new Response(null, { status: 202 });
@@ -251,7 +319,7 @@ async function handleMcp(env, body) {
       const tool = TOOLS[params?.name];
       if (!tool) return fail(-32602, "未知工具: " + params?.name);
       const state = await loadState(env);
-      const result = await tool.run(state, params.arguments || {});
+      const result = await tool.run(state, params.arguments || {}, env);
       await saveState(env, state);
       return reply({ content: [{ type: "text", text: JSON.stringify(result, null, 2) }] });
     }
