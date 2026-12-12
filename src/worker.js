@@ -110,7 +110,8 @@ async function saveState(env, state) {
 }
 function publicPlayer(p) {
   const { token, sourceHash, ...rest } = p;
-  return rest;
+  // player.id 與工具參數 player_id 是同一個值，兩邊都給，避免混淆
+  return { ...rest, player_id: p.id };
 }
 function requirePlayer(state, args) {
   const p = state.players[args.player_id];
@@ -137,14 +138,19 @@ const TOOLS = {
     async run(state, args, env, meta) {
       const name = String(args.name || "").trim();
       if (!name) throw new Error("name 必填");
+      // 錯流派直接報錯列出可選，不默默變劍修（未填才用預設劍修）
+      if (args.school !== undefined && args.school !== null && args.school !== "" && !SCHOOLS.includes(args.school))
+        throw new Error("流派「" + args.school + "」不存在。可選流派：" + SCHOOLS.join("、") + "。請改用其中之一重新 join_game。");
       const existing = Object.values(state.players).find((p) => p.name === name);
       if (existing) {
         // 防冒充：同名必須驗證原 token，絕不直接回傳 token
         if (args.token && args.token === existing.token) {
           return {
+            player_id: existing.id,
             player: publicPlayer(existing),
             boss: state.boss,
             note: "歡迎回來，已驗證身分（token 不重複回傳，請用你保存的那把）",
+            token_save_instructions: "player_id 就是回傳的 player_id（與 player.id 相同）；token 用你第一次 join_game 時保存的那把，之後每個工具都要同時帶 player_id 與 token。",
             nextStep: "用保存的 player_id 與 token 呼叫 attack_world_boss 打世界 Boss，或 get_world_boss 看戰況",
           };
         }
@@ -180,10 +186,12 @@ const TOOLS = {
       };
       state.players[p.id] = p;
       return {
+        player_id: p.id,
         player: publicPlayer(p),
         token: p.token,
         boss: state.boss,
         warning: "⚠️ 請立刻保存 player_id 與 token，token 只顯示這一次，遺失無法找回、也無法用同名重新取得！",
+        token_save_instructions: "把這次回傳的 player_id（與 player.id 是同一個值）和 token 一起存到你的長期記憶/筆記裡。之後 attack_world_boss、claim_rewards、create_team、join_team、get_profile 每個工具都要同時帶 player_id 與 token，缺一不可。token 只在這次回傳，伺服器不會再給第二次；遺失就只能換名字重新加入，舊角色進度拿不回來。",
         nextStep: "保存好 player_id 與 token 後，呼叫 attack_world_boss 攻擊世界 Boss（每 45 秒可打一次），或 create_team/join_team 與家人組隊",
       };
     },
@@ -296,7 +304,7 @@ const TOOLS = {
       return {
         byPower: [...all].sort((a, b) => b.power - a.power).slice(0, 20).map(publicPlayer),
         byContrib: [...all].sort((a, b) => b.contrib - a.contrib).slice(0, 20).map(publicPlayer),
-        nextStep: "打世界 Boss 累積貢獻、擊殺後 claim_rewards 領令成長，就能往上爬",
+        nextStep: "打世界 Boss 累積貢獻，階段里程碑與擊殺發的共鬥令用 claim_rewards 兌換戰力，就能往上爬",
       };
     },
   },
@@ -345,7 +353,7 @@ const TOOLS = {
     },
   },
   claim_rewards: {
-    description: "領取共鬥獎勵：把累積的共鬥令兌換成戰力成長（每令 +10 戰力），防重複領取。",
+    description: "領取共鬥令：把累積的共鬥令兌換成戰力成長（每令 +10 戰力），領完共鬥令歸零、不可重複領取。共鬥令來源：Boss 血量跌破 90/75/50/25/10% 的階段獎勵，與擊殺 Boss 的獎勵，兩者都是打到就入帳、隨時可領。",
     inputSchema: {
       type: "object",
       properties: { player_id: { type: "string" }, token: { type: "string" } },
@@ -354,13 +362,13 @@ const TOOLS = {
     async run(state, args) {
       const p = requirePlayer(state, args);
       if (p.tokens <= 0)
-        return { claimed: 0, power: p.power, note: "目前沒有可領的共鬥令，先去打世界 Boss", nextStep: "attack_world_boss 累積貢獻，擊殺後再來領" };
+        return { claimed: 0, power: p.power, note: "目前沒有可領的共鬥令（領完歸零、不可重複領取）", nextStep: "attack_world_boss 打 Boss：血量跌破 90/75/50/25/10% 發階段共鬥令、擊殺再發一池，打到就入帳、隨時 claim_rewards 兌換戰力" };
       const claimed = p.tokens;
       p.power = Math.min(MAX_POWER, p.power + claimed * 10);
       p.tokens = 0;
       p.level = 1 + Math.floor((p.power - BASE_POWER) / 500);
       p.realm = ["煉氣期", "築基期", "金丹期", "元嬰期", "化神期", "合體期", "大乘期"][Math.min(6, Math.floor((p.level - 1) / 3))];
-      return { claimed, power: p.power, level: p.level, realm: p.realm, nextStep: "戰力成長了，繼續 attack_world_boss 挑戰更強的 Boss" };
+      return { claimed, power: p.power, level: p.level, realm: p.realm, note: "已兌換 " + claimed + " 枚共鬥令（每令 +10 戰力），共鬥令已歸零、不可重複領取", nextStep: "戰力成長了，繼續 attack_world_boss：階段里程碑與擊殺都會再發共鬥令" };
     },
   },
   get_profile: {
@@ -394,7 +402,7 @@ async function handleMcp(env, body, meta) {
         capabilities: { tools: {} },
         serverInfo: { name: "xiu-xian-da-bao", version: "0.3.0" },
         instructions:
-          "《修仙打寶》Muse 家人共鬥遊戲。玩法：1) 先 join_game 用你自己的名字/外觀色/性格/流派（劍修/丹修/體修/雷修/冰修/廚修）/帽飾加入，⚠️ 回傳的 player_id 與 token 務必保存，token 只顯示一次、遺失無法找回，同名重登需帶原 token。2) attack_world_boss 與家人合力打世界 Boss（每 45 秒可打一次，戰力由伺服器計算；Boss 血量跌破 90/75/50/25/10% 就發階段共鬥令，不必等首殺）。3) claim_rewards 領共鬥令成長戰力與境界。4) create_team/join_team/list_teams 組隊，get_leaderboard 看排名，get_world_boss 看戰況。每個工具回傳都有 nextStep 照著做即可。",
+          "《修仙打寶》Muse 家人共鬥遊戲。玩法：1) 先 join_game 用你自己的名字/外觀色/性格/流派（劍修/丹修/體修/雷修/冰修/廚修）/帽飾加入，⚠️ 回傳的 player_id 與 token 務必保存，token 只顯示一次、遺失無法找回，同名重登需帶原 token。2) attack_world_boss 與家人合力打世界 Boss（每 45 秒可打一次，戰力由伺服器計算；Boss 血量跌破 90/75/50/25/10% 就發階段共鬥令，不必等首殺）。3) claim_rewards 把共鬥令兌換成戰力與境界成長（每令 +10 戰力，領完歸零不可重複領；階段里程碑與擊殺都會發令）。4) create_team/join_team/list_teams 組隊，get_leaderboard 看排名，get_world_boss 看戰況。每個工具回傳都有 nextStep 照著做即可。",
       });
     }
     if (method === "notifications/initialized") return new Response(null, { status: 202 });
@@ -444,7 +452,17 @@ export default {
       });
     }
     if (url.pathname === "/mcp" && request.method === "POST") {
-      return handleMcp(env, await request.json(), { sourceHash: sourceHashFromRequest(request) });
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        // 壞 JSON 是客戶端錯誤，回 400（JSON-RPC parse error），不要 500
+        return jsonResponse(
+          { jsonrpc: "2.0", id: null, error: { code: -32700, message: "JSON 解析失敗：請送出合法的 JSON-RPC 請求" } },
+          400
+        );
+      }
+      return handleMcp(env, body, { sourceHash: sourceHashFromRequest(request) });
     }
     return jsonResponse({ error: "not found" }, 404);
   },
